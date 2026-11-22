@@ -49,8 +49,6 @@ export class AppModule implements NestModule {
     // Blocked keys are rejected first, before any other API key handling.
     consumer.apply(BlacklistMiddleware).forRoutes('*');
 
-    // Per-IP request limit (default 100/min). Health checks are exempt so
-    // monitors never get throttled.
     consumer
       .apply(RateLimitMiddleware)
       .exclude({ path: 'health', method: RequestMethod.GET })
