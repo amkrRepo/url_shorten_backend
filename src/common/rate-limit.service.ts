@@ -1,4 +1,5 @@
-import { Inject, Injectable, OnModuleDestroy } from '@nestjs/common';
+import { Inject, Injectable, Logger } from '@nestjs/common';
+import { RedisService } from '../redis/redis.service';
 
 export interface RateLimitOptions {
   limit: number;
@@ -19,57 +20,71 @@ export interface RateLimitResult {
   resetAt: number;
 }
 
-interface Window {
-  count: number;
-  start: number;
-}
+export const RATE_LIMIT_KEY_PREFIX = 'rl:';
+
+// INCR and PEXPIRE run as one atomic step. If they were two separate
+// commands, a crash between them would leave a counter with no expiry and
+// block that client forever. The PTTL < 0 branch repairs such a key anyway.
+const HIT_SCRIPT = `
+local count = redis.call('INCR', KEYS[1])
+if count == 1 then
+  redis.call('PEXPIRE', KEYS[1], ARGV[1])
+end
+local ttl = redis.call('PTTL', KEYS[1])
+if ttl < 0 then
+  redis.call('PEXPIRE', KEYS[1], ARGV[1])
+  ttl = tonumber(ARGV[1])
+end
+return {count, ttl}
+`;
 
 @Injectable()
-export class RateLimitService implements OnModuleDestroy {
-  private readonly windows = new Map<string, Window>();
-  private readonly cleanupTimer: NodeJS.Timeout;
+export class RateLimitService {
+  private readonly logger = new Logger(RateLimitService.name);
+  private redisDown = false;
 
   constructor(
     @Inject(RATE_LIMIT_OPTIONS) private readonly options: RateLimitOptions,
-  ) {
-    this.cleanupTimer = setInterval(() => this.cleanup(), options.windowMs);
-    this.cleanupTimer.unref();
-  }
+    private readonly redis: RedisService,
+  ) {}
 
-  hit(key: string): RateLimitResult {
-    const now = Date.now();
+  /**
+   * Counts one request for `key` in a fixed window stored in Redis.
+   * Returns null when Redis is unreachable: the caller should let the request
+   * through (fail open) so a Redis outage doesn't take the whole API down.
+   */
+  async hit(key: string): Promise<RateLimitResult | null> {
     const { limit, windowMs } = this.options;
 
-    let window = this.windows.get(key);
-    if (!window || now - window.start >= windowMs) {
-      window = { count: 0, start: now };
-      this.windows.set(key, window);
+    let count: number;
+    let ttl: number;
+    try {
+      [count, ttl] = (await this.redis.eval(
+        HIT_SCRIPT,
+        1,
+        `${RATE_LIMIT_KEY_PREFIX}${key}`,
+        windowMs,
+      )) as [number, number];
+    } catch (error) {
+      // Log only when Redis first fails, not on every request while it's down.
+      if (!this.redisDown) {
+        this.redisDown = true;
+        this.logger.warn(
+          `Rate limiting disabled, Redis unavailable: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      return null;
     }
 
-    const resetAt = window.start + windowMs;
+    if (this.redisDown) {
+      this.redisDown = false;
+      this.logger.log('Rate limiting restored, Redis is reachable again');
+    }
 
-    if (window.count >= limit) {
+    const resetAt = Date.now() + ttl;
+    if (count > limit) {
       return { allowed: false, limit, remaining: 0, resetAt };
     }
-
-    window.count++;
-    return { allowed: true, limit, remaining: limit - window.count, resetAt };
-  }
-
-  cleanup() {
-    const now = Date.now();
-    for (const [key, window] of this.windows) {
-      if (now - window.start >= this.options.windowMs) {
-        this.windows.delete(key);
-      }
-    }
-  }
-
-  get size() {
-    return this.windows.size;
-  }
-
-  onModuleDestroy() {
-    clearInterval(this.cleanupTimer);
+    return { allowed: true, limit, remaining: limit - count, resetAt };
   }
 }

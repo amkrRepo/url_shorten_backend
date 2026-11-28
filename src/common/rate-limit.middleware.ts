@@ -8,9 +8,15 @@ export class RateLimitMiddleware implements NestMiddleware {
   constructor(private readonly rateLimitService: RateLimitService) {}
 
   @TimeMiddleware()
-  use(req: Request, res: Response, next: NextFunction) {
+  async use(req: Request, res: Response, next: NextFunction) {
     const ip = req.ip ?? req.socket.remoteAddress ?? 'unknown';
-    const result = this.rateLimitService.hit(ip);
+    const result = await this.rateLimitService.hit(`ip:${ip}`);
+
+    // Redis is down: fail open, without rate-limit headers we can't vouch for.
+    if (!result) {
+      next();
+      return;
+    }
 
     res.setHeader('X-RateLimit-Limit', result.limit);
     res.setHeader('X-RateLimit-Remaining', result.remaining);
