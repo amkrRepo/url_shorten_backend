@@ -25,6 +25,10 @@ import type { Response } from 'express';
 import { APIKeyGuard } from '../../auth/guards/api-key.guard';
 import type { AuthenticatedRequest } from '../../auth/guards/api-key.guard';
 import { TierGuard } from '../../auth/guards/tier.guard';
+import {
+  RedirectRateLimitGuard,
+  ShortenRateLimitGuard,
+} from './rate-limit.guard';
 
 const BROWSER_CACHE_MAX_AGE_SECONDS =
   Number(process.env.BROWSER_CACHE_MAX_AGE_SECONDS) || 300;
@@ -62,6 +66,7 @@ abstract class UrlsController {
   }
 
   @Get('redirect')
+  @UseGuards(RedirectRateLimitGuard)
   async redirect(
     @Query('short_code') short_code: string | string[],
     @Query('password') password: string | string[] | undefined,
@@ -112,14 +117,14 @@ export class UrlsV1Controller extends UrlsController {
 @Controller({ path: 'urls', version: '2' })
 export class UrlsV2Controller extends UrlsController {
   @Post('shorten')
-  @UseGuards(APIKeyGuard)
+  @UseGuards(APIKeyGuard, ShortenRateLimitGuard)
   @HttpCode(HttpStatus.CREATED)
   shorten(@Body() dto: UrlDetailsDto, @Req() req: AuthenticatedRequest) {
     return this.urlsService.createShortUrl(dto, req.user.id);
   }
 
   @Post('shorten/batch')
-  @UseGuards(APIKeyGuard, TierGuard)
+  @UseGuards(APIKeyGuard, TierGuard, ShortenRateLimitGuard)
   @HttpCode(207)
   shortenBatch(@Body() dto: BatchShortenDto, @Req() req: AuthenticatedRequest) {
     return this.urlsService.createShortUrlsBatch(dto.urls, req.user.id);

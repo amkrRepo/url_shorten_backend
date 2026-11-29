@@ -1,17 +1,37 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { RedisService } from '../redis/redis.service';
 
+export type RateLimitedRoute = 'shorten' | 'redirect';
+export type Tier = 'free' | 'enterprise';
+
 export interface RateLimitOptions {
-  limit: number;
   windowMs: number;
+  /** Requests allowed per window, by route and tier. */
+  limits: Record<RateLimitedRoute, Record<Tier, number>>;
 }
 
 export const RATE_LIMIT_OPTIONS = Symbol('RATE_LIMIT_OPTIONS');
 
+const envNumber = (name: string, fallback: number) =>
+  Number(process.env[name]) || fallback;
+
 export const rateLimitOptionsFromEnv = (): RateLimitOptions => ({
-  limit: Number(process.env.RATE_LIMIT_MAX) || 100,
-  windowMs: Number(process.env.RATE_LIMIT_WINDOW_MS) || 60_000,
+  windowMs: envNumber('RATE_LIMIT_WINDOW_MS', 60_000),
+  limits: {
+    shorten: {
+      free: envNumber('RATE_LIMIT_SHORTEN_FREE', 5),
+      enterprise: envNumber('RATE_LIMIT_SHORTEN_ENTERPRISE', 10),
+    },
+    redirect: {
+      free: envNumber('RATE_LIMIT_REDIRECT_FREE', 5),
+      enterprise: envNumber('RATE_LIMIT_REDIRECT_ENTERPRISE', 50),
+    },
+  },
 });
+
+/** users.tier is a nullable string; anything that isn't enterprise is free. */
+export const toTier = (tier: string | null | undefined): Tier =>
+  tier === 'enterprise' ? 'enterprise' : 'free';
 
 export interface RateLimitResult {
   allowed: boolean;
@@ -48,13 +68,17 @@ export class RateLimitService {
     private readonly redis: RedisService,
   ) {}
 
+  limitFor(route: RateLimitedRoute, tier: Tier): number {
+    return this.options.limits[route][tier];
+  }
+
   /**
    * Counts one request for `key` in a fixed window stored in Redis.
    * Returns null when Redis is unreachable: the caller should let the request
    * through (fail open) so a Redis outage doesn't take the whole API down.
    */
-  async hit(key: string): Promise<RateLimitResult | null> {
-    const { limit, windowMs } = this.options;
+  async hit(key: string, limit: number): Promise<RateLimitResult | null> {
+    const { windowMs } = this.options;
 
     let count: number;
     let ttl: number;

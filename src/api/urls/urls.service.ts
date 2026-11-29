@@ -24,7 +24,7 @@ const MAX_GENERATION_ATTEMPTS = 5;
 const VISIT_FLUSH_INTERVAL_MS = 10000;
 const VISIT_FLUSH_MAX_CODES = 500;
 
-const REDIRECT_CACHE_PREFIX = 'redirect:';
+export const REDIRECT_CACHE_PREFIX = 'redirect:';
 const REDIRECT_CACHE_MAX_TTL_MS =
   Number(process.env.REDIRECT_CACHE_TTL_SECONDS ?? 86400) * 1000;
 
@@ -33,9 +33,17 @@ interface PendingVisits {
   lastAccessedAt: Date;
 }
 
+/** Who created a short link; their tier sets the link's redirect limit. */
+export interface RedirectOwner {
+  id: number | null;
+  tier: string | null;
+}
+
 interface CachedRedirect {
   originalUrl: string;
   browserCacheable: boolean;
+  // Cached so the redirect rate limit doesn't need a DB query per click.
+  owner: RedirectOwner;
 }
 
 export interface RedirectResolution {
@@ -245,12 +253,10 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
       : 'Failed to shorten the URL';
   }
 
-  async findByShortCode(
-    short_code: string,
-    password?: string,
-  ): Promise<urlsModel> {
+  async findByShortCode(short_code: string, password?: string) {
     const url = await this.dbService.urls.findFirst({
       where: { short_code, deleted_at: null },
+      include: { user: { select: { tier: true } } },
     });
 
     if (!url) {
@@ -291,7 +297,11 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
     if (this.redirectCacheEnabled && !url.password) {
       await this.writeCachedRedirect(
         short_code,
-        { originalUrl: url.original_url, browserCacheable },
+        {
+          originalUrl: url.original_url,
+          browserCacheable,
+          owner: { id: url.user_id, tier: url.user?.tier ?? null },
+        },
         url.expiry_date,
       );
     }
@@ -301,6 +311,27 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
       cacheHit: false,
       browserCacheable,
     };
+  }
+
+  /**
+   * Owner of a short link, for the redirect rate limit. Reads the redirect
+   * cache first and only queries the DB on a miss. Doesn't touch hit/miss
+   * stats or visit counts. Unknown links return an ownerless result (free
+   * tier), so requests for missing codes are rate limited too.
+   */
+  async getRedirectOwner(short_code: string): Promise<RedirectOwner> {
+    if (this.redirectCacheEnabled) {
+      const cached = await this.readCachedRedirect(short_code);
+      if (cached) {
+        return cached.owner;
+      }
+    }
+
+    const url = await this.dbService.urls.findFirst({
+      where: { short_code, deleted_at: null },
+      select: { user_id: true, user: { select: { tier: true } } },
+    });
+    return { id: url?.user_id ?? null, tier: url?.user?.tier ?? null };
   }
 
   async getRedirectCacheStats(): Promise<RedirectCacheStats> {
@@ -329,7 +360,11 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
   ): Promise<CachedRedirect | null> {
     try {
       const raw = await this.redis.get(REDIRECT_CACHE_PREFIX + short_code);
-      return raw ? (JSON.parse(raw) as CachedRedirect) : null;
+      if (!raw) return null;
+      const entry = JSON.parse(raw) as Partial<CachedRedirect>;
+      // Entries cached before owners were stored have no owner: treat them
+      // as a miss so they're rewritten with one.
+      return entry.owner ? (entry as CachedRedirect) : null;
     } catch (error) {
       this.logger.warn(
         `Redirect cache read failed for "${short_code}": ${this.errorMessage(error)}`,
