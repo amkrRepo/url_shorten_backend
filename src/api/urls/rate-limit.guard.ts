@@ -19,14 +19,16 @@ async function enforceLimit(
   const result = await rateLimit.hit(key, limit);
   if (!result) return;
 
+  // Limit = bucket capacity, Reset = when the bucket is full again.
   res.setHeader('X-RateLimit-Limit', result.limit);
   res.setHeader('X-RateLimit-Remaining', result.remaining);
   res.setHeader('X-RateLimit-Reset', Math.ceil(result.resetAt / 1000));
 
   if (!result.allowed) {
+    // Only one token is needed to retry, not a full bucket.
     const retryAfter = Math.max(
       1,
-      Math.ceil((result.resetAt - Date.now()) / 1000),
+      Math.ceil((result.retryAt - Date.now()) / 1000),
     );
     res.setHeader('Retry-After', retryAfter);
     throw new HttpException(

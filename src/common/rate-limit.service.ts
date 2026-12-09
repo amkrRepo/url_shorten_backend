@@ -5,8 +5,7 @@ export type RateLimitedRoute = 'shorten' | 'redirect';
 export type Tier = 'free' | 'enterprise';
 
 export interface RateLimitOptions {
-  windowMs: number;
-  /** Requests allowed per window, by route and tier. */
+  refillMs: number;
   limits: Record<RateLimitedRoute, Record<Tier, number>>;
 }
 
@@ -16,7 +15,7 @@ const envNumber = (name: string, fallback: number) =>
   Number(process.env[name]) || fallback;
 
 export const rateLimitOptionsFromEnv = (): RateLimitOptions => ({
-  windowMs: envNumber('RATE_LIMIT_WINDOW_MS', 60_000),
+  refillMs: envNumber('RATE_LIMIT_REFILL_MS', 60_000),
   limits: {
     shorten: {
       free: envNumber('RATE_LIMIT_SHORTEN_FREE', 5),
@@ -38,24 +37,45 @@ export interface RateLimitResult {
   limit: number;
   remaining: number;
   resetAt: number;
+  retryAt: number;
 }
 
-export const RATE_LIMIT_KEY_PREFIX = 'rl:';
+export const RATE_LIMIT_KEY_PREFIX = 'rl:tb:';
 
-// INCR and PEXPIRE run as one atomic step. If they were two separate
-// commands, a crash between them would leave a counter with no expiry and
-// block that client forever. The PTTL < 0 branch repairs such a key anyway.
-const HIT_SCRIPT = `
-local count = redis.call('INCR', KEYS[1])
-if count == 1 then
-  redis.call('PEXPIRE', KEYS[1], ARGV[1])
+const TAKE_TOKEN_SCRIPT = `
+local capacity = tonumber(ARGV[1])
+local refill_ms = tonumber(ARGV[2])
+local rate = capacity / refill_ms
+
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+
+local state = redis.call('HMGET', KEYS[1], 'tokens', 'ts')
+local tokens = tonumber(state[1])
+local ts = tonumber(state[2])
+if tokens == nil or ts == nil then
+  tokens = capacity
+  ts = now
 end
-local ttl = redis.call('PTTL', KEYS[1])
-if ttl < 0 then
-  redis.call('PEXPIRE', KEYS[1], ARGV[1])
-  ttl = tonumber(ARGV[1])
+
+tokens = math.min(capacity, tokens + math.max(0, now - ts) * rate)
+
+local allowed = 0
+if tokens >= 1 then
+  tokens = tokens - 1
+  allowed = 1
 end
-return {count, ttl}
+
+local ms_until_full = math.ceil((capacity - tokens) / rate)
+local ms_until_next = 0
+if tokens < 1 then
+  ms_until_next = math.ceil((1 - tokens) / rate)
+end
+
+redis.call('HSET', KEYS[1], 'tokens', tostring(tokens), 'ts', now)
+redis.call('PEXPIRE', KEYS[1], math.max(1, ms_until_full))
+
+return {allowed, math.floor(tokens), ms_until_next, ms_until_full}
 `;
 
 @Injectable()
@@ -73,22 +93,26 @@ export class RateLimitService {
   }
 
   /**
-   * Counts one request for `key` in a fixed window stored in Redis.
+   * Takes one token from the bucket for `key`, whose capacity is `limit` and
+   * which refills fully every `refillMs`. A client can burst up to `limit`
+   * requests at once, then gets one more every `refillMs / limit`.
+   *
    * Returns null when Redis is unreachable: the caller should let the request
    * through (fail open) so a Redis outage doesn't take the whole API down.
    */
   async hit(key: string, limit: number): Promise<RateLimitResult | null> {
-    const { windowMs } = this.options;
-
-    let count: number;
-    let ttl: number;
+    let allowed: number;
+    let remaining: number;
+    let msUntilNext: number;
+    let msUntilFull: number;
     try {
-      [count, ttl] = (await this.redis.eval(
-        HIT_SCRIPT,
+      [allowed, remaining, msUntilNext, msUntilFull] = (await this.redis.eval(
+        TAKE_TOKEN_SCRIPT,
         1,
         `${RATE_LIMIT_KEY_PREFIX}${key}`,
-        windowMs,
-      )) as [number, number];
+        limit,
+        this.options.refillMs,
+      )) as [number, number, number, number];
     } catch (error) {
       // Log only when Redis first fails, not on every request while it's down.
       if (!this.redisDown) {
@@ -105,10 +129,13 @@ export class RateLimitService {
       this.logger.log('Rate limiting restored, Redis is reachable again');
     }
 
-    const resetAt = Date.now() + ttl;
-    if (count > limit) {
-      return { allowed: false, limit, remaining: 0, resetAt };
-    }
-    return { allowed: true, limit, remaining: limit - count, resetAt };
+    const now = Date.now();
+    return {
+      allowed: allowed === 1,
+      limit,
+      remaining,
+      resetAt: now + msUntilFull,
+      retryAt: now + msUntilNext,
+    };
   }
 }
