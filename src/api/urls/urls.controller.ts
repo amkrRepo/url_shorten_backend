@@ -25,19 +25,18 @@ import type { Response } from 'express';
 import { APIKeyGuard } from '../../auth/guards/api-key.guard';
 import type { AuthenticatedRequest } from '../../auth/guards/api-key.guard';
 import { TierGuard } from '../../auth/guards/tier.guard';
+import {
+  RedirectRateLimitGuard,
+  ShortenRateLimitGuard,
+} from './rate-limit.guard';
 
-// @Injectable() makes TS emit the constructor's param types; without a
-// decorator here the v1/v2 subclasses get no UrlsService injected.
+const BROWSER_CACHE_MAX_AGE_SECONDS =
+  Number(process.env.BROWSER_CACHE_MAX_AGE_SECONDS) || 300;
+
 @Injectable()
 abstract class UrlsController {
   constructor(readonly urlsService: UrlsService) {}
 
-  /**
-   * `?short_code=a&short_code=b` (or a missing param) makes Express give
-   * an array/undefined instead of a string, which Prisma rejects with a
-   * validation error that would surface as a 500. Normalize it to a
-   * 400 here instead.
-   */
   requireShortCode(short_code: string | string[]): string {
     if (typeof short_code !== 'string' || short_code.length === 0) {
       throw new BadRequestException('short_code query parameter is required');
@@ -46,12 +45,6 @@ abstract class UrlsController {
     return short_code;
   }
 
-  /**
-   * `?password=a&password=b` (or `?password=`) makes Express give an array
-   * or an empty string instead of the single password. Normalize both to
-   * `undefined` so a protected short_code reports 403 instead of being
-   * compared against a malformed value.
-   */
   private optionalPassword(
     password: string | string[] | undefined,
   ): string | undefined {
@@ -73,7 +66,7 @@ abstract class UrlsController {
   }
 
   @Get('redirect')
-  @HttpCode(HttpStatus.PERMANENT_REDIRECT)
+  @UseGuards(RedirectRateLimitGuard)
   async redirect(
     @Query('short_code') short_code: string | string[],
     @Query('password') password: string | string[] | undefined,
@@ -81,12 +74,31 @@ abstract class UrlsController {
   ) {
     const code = this.requireShortCode(short_code);
 
-    const url = await this.urlsService.findByShortCode(
-      code,
-      this.optionalPassword(password),
-    );
+    const { originalUrl, cacheHit, browserCacheable } =
+      await this.urlsService.resolveRedirectUrl(
+        code,
+        this.optionalPassword(password),
+      );
 
-    res.redirect(HttpStatus.FOUND, url.original_url);
+    res.setHeader('X-Cache', cacheHit ? 'HIT' : 'MISS');
+    res.setHeader(
+      'Cache-Control',
+      browserCacheable
+        ? `private, max-age=${BROWSER_CACHE_MAX_AGE_SECONDS}`
+        : 'no-store',
+    );
+    res.redirect(HttpStatus.FOUND, originalUrl);
+  }
+
+  @Get('cache-stats')
+  async cacheStats() {
+    return this.urlsService.getRedirectCacheStats();
+  }
+
+  @Post('cache-stats/reset')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  async resetCacheStats() {
+    await this.urlsService.resetRedirectCacheStats();
   }
 }
 
@@ -105,14 +117,14 @@ export class UrlsV1Controller extends UrlsController {
 @Controller({ path: 'urls', version: '2' })
 export class UrlsV2Controller extends UrlsController {
   @Post('shorten')
-  @UseGuards(APIKeyGuard)
+  @UseGuards(APIKeyGuard, ShortenRateLimitGuard)
   @HttpCode(HttpStatus.CREATED)
   shorten(@Body() dto: UrlDetailsDto, @Req() req: AuthenticatedRequest) {
     return this.urlsService.createShortUrl(dto, req.user.id);
   }
 
   @Post('shorten/batch')
-  @UseGuards(APIKeyGuard, TierGuard)
+  @UseGuards(APIKeyGuard, TierGuard, ShortenRateLimitGuard)
   @HttpCode(207)
   shortenBatch(@Body() dto: BatchShortenDto, @Req() req: AuthenticatedRequest) {
     return this.urlsService.createShortUrlsBatch(dto.urls, req.user.id);

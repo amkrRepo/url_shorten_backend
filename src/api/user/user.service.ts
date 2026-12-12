@@ -1,14 +1,22 @@
 import {
   BadRequestException,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import { DbService } from '../../db/db.service';
+import { RedisService } from '../../redis/redis.service';
+import { REDIRECT_CACHE_PREFIX } from '../urls/urls.service';
 import { UsersDto } from './dto/user.dto';
 
 @Injectable()
 export class UserService {
-  constructor(private readonly dbService: DbService) {}
+  private readonly logger = new Logger(UserService.name);
+
+  constructor(
+    private readonly dbService: DbService,
+    private readonly redis: RedisService,
+  ) {}
 
   async findUserByApiKey(key: string) {
     return this.dbService.users.findUnique({
@@ -46,9 +54,35 @@ export class UserService {
       return user;
     }
 
-    return this.dbService.users.update({
+    const updated = await this.dbService.users.update({
       where: { email },
       data: { tier: 'enterprise' },
     });
+
+    await this.invalidateCachedRedirects(updated.id);
+    return updated;
+  }
+
+  /**
+   * Cached redirects store the owner's tier for the redirect rate limit.
+   * Drop this user's entries so the new tier applies on the next click
+   * instead of after the cache TTL.
+   */
+  private async invalidateCachedRedirects(userId: number): Promise<void> {
+    try {
+      const urls = await this.dbService.urls.findMany({
+        where: { user_id: userId },
+        select: { short_code: true },
+      });
+      if (urls.length > 0) {
+        await this.redis.unlink(
+          ...urls.map((url) => REDIRECT_CACHE_PREFIX + url.short_code),
+        );
+      }
+    } catch (error) {
+      this.logger.warn(
+        `Could not invalidate cached redirects for user ${userId}; the old tier applies to redirects until the cache TTL ends: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
   }
 }

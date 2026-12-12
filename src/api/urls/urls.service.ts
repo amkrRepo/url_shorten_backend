@@ -5,16 +5,60 @@ import {
   GoneException,
   HttpException,
   Injectable,
+  Logger,
   NotFoundException,
+  OnModuleDestroy,
+  OnModuleInit,
 } from '@nestjs/common';
 import { isURL } from 'class-validator';
 import { DbService } from '../../db/db.service';
+import { RedisService } from '../../redis/redis.service';
+import { Prisma } from '../../../generated/prisma/client';
 import type { UrlDetailsDto } from './dto/urls.dto';
 import type { urlsModel } from 'generated/prisma/models/urls';
 import { generateShortCode } from '../../common/short-code-utils';
 import { hashPassword, verifyPassword } from '../../common/password-utils';
 
 const MAX_GENERATION_ATTEMPTS = 5;
+
+const VISIT_FLUSH_INTERVAL_MS = 10000;
+const VISIT_FLUSH_MAX_CODES = 500;
+
+export const REDIRECT_CACHE_PREFIX = 'redirect:';
+const REDIRECT_CACHE_MAX_TTL_MS =
+  Number(process.env.REDIRECT_CACHE_TTL_SECONDS ?? 86400) * 1000;
+
+interface PendingVisits {
+  count: number;
+  lastAccessedAt: Date;
+}
+
+/** Who created a short link; their tier sets the link's redirect limit. */
+export interface RedirectOwner {
+  id: number | null;
+  tier: string | null;
+}
+
+interface CachedRedirect {
+  originalUrl: string;
+  browserCacheable: boolean;
+  // Cached so the redirect rate limit doesn't need a DB query per click.
+  owner: RedirectOwner;
+}
+
+export interface RedirectResolution {
+  originalUrl: string;
+  cacheHit: boolean;
+  browserCacheable: boolean;
+}
+
+export interface RedirectCacheStats {
+  enabled: boolean;
+  hits: number;
+  misses: number;
+  hitRatio: number;
+  size: number;
+}
 
 export interface BatchShortenSuccess extends urlsModel {
   index: number;
@@ -38,8 +82,46 @@ export type PublicUrl = Omit<urlsModel, 'password'> & {
 };
 
 @Injectable()
-export class UrlsService {
-  constructor(private readonly dbService: DbService) {}
+export class UrlsService implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(UrlsService.name);
+
+  private readonly redirectCacheEnabled =
+    process.env.REDIRECT_CACHE_ENABLED !== 'false';
+
+  private cacheHits = 0;
+  private cacheMisses = 0;
+
+  /** short_code -> visits not yet written to the DB. */
+  private visitBuffer = new Map<string, PendingVisits>();
+  private flushTimer?: NodeJS.Timeout;
+  private inFlightFlush: Promise<void> | null = null;
+  private lastFlushFailed = false;
+
+  constructor(
+    private readonly dbService: DbService,
+    private readonly redis: RedisService,
+  ) {}
+
+  onModuleInit() {
+    this.flushTimer = setInterval(() => {
+      void this.flushVisits();
+    }, VISIT_FLUSH_INTERVAL_MS);
+    // Don't keep the process alive just for the flush timer.
+    this.flushTimer.unref();
+  }
+
+  async onModuleDestroy() {
+    clearInterval(this.flushTimer);
+
+    await this.inFlightFlush;
+    await this.flushVisits();
+
+    if (this.visitBuffer.size > 0) {
+      this.logger.error(
+        `Shutting down with ${this.visitBuffer.size} short_code(s) of unflushed visits`,
+      );
+    }
+  }
 
   async getUrlDetails(short_code: string) {
     const urlDetails = await this.dbService.urls.findUnique({
@@ -57,11 +139,6 @@ export class UrlsService {
     return urlDetails;
   }
 
-  /**
-   * Lists every live (not soft-deleted) URL owned by `userId`, newest
-   * first. Expired rows are included so the owner can still see and
-   * clean them up.
-   */
   async listUserUrls(userId: number): Promise<PublicUrl[]> {
     const urls = await this.dbService.urls.findMany({
       where: { user_id: userId, deleted_at: null },
@@ -84,8 +161,6 @@ export class UrlsService {
 
     const expiry_date = dto.expiry_date ? new Date(dto.expiry_date) : null;
 
-    // A user-requested code has no fallback: a collision means the code is
-    // already taken, so it surfaces as 409 instead of being retried.
     if (dto.custom_code) {
       try {
         return await this.dbService.urls.create({
@@ -106,19 +181,9 @@ export class UrlsService {
       }
     }
 
-    // Every request creates a fresh row with its own short_code, even
-    // when the original_url has been shortened before. The only unique
-    // constraint is short_code, so the only failure worth retrying is a
-    // generated-code collision.
     return this.createGeneratedUrl(dto.original_url, userId, expiry_date);
   }
 
-  /**
-   * Shortens every entry independently so one bad URL never blocks the
-   * rest of the batch. Each entry is pushed onto `successful` (and
-   * persisted) or onto `failed` with the reason, and both lists are
-   * returned so the client can reconcile them by `index`.
-   */
   async createShortUrlsBatch(
     urls: string[],
     userId?: number,
@@ -175,8 +240,6 @@ export class UrlsService {
           throw error;
         }
 
-        // short_code is the only unique constraint, so this collision is
-        // a duplicate generated code. Loop and try a fresh one.
         lastError = error;
       }
     }
@@ -190,18 +253,10 @@ export class UrlsService {
       : 'Failed to shorten the URL';
   }
 
-  /**
-   * Looks up a live (not soft-deleted) URL by its short_code and records
-   * the visit. Throws NotFoundException (404) when no matching record
-   * exists or the record has been deleted, and ForbiddenException (403)
-   * when the record is password protected and `password` does not match.
-   */
-  async findByShortCode(
-    short_code: string,
-    password?: string,
-  ): Promise<urlsModel> {
+  async findByShortCode(short_code: string, password?: string) {
     const url = await this.dbService.urls.findFirst({
       where: { short_code, deleted_at: null },
+      include: { user: { select: { tier: true } } },
     });
 
     if (!url) {
@@ -214,28 +269,243 @@ export class UrlsService {
       throw new GoneException('This URL has expired');
     }
 
-    // Verified before the visit is recorded so a rejected attempt never
-    // counts as a visit.
     await this.assertPasswordMatches(url, password);
 
-    const updatedUrl = await this.dbService.urls.update({
-      where: { id: url.id },
-      data: {
-        visit_count: {
-          increment: 1,
-        },
-        last_accessed_at: new Date(),
-      },
-    });
+    this.recordVisit(short_code);
 
-    return updatedUrl;
+    return url;
+  }
+
+  async resolveRedirectUrl(
+    short_code: string,
+    password?: string,
+  ): Promise<RedirectResolution> {
+    if (this.redirectCacheEnabled) {
+      const cached = await this.readCachedRedirect(short_code);
+      if (cached) {
+        this.cacheHits++;
+        this.recordVisit(short_code);
+        return { ...cached, cacheHit: true };
+      }
+    }
+
+    this.cacheMisses++;
+    const url = await this.findByShortCode(short_code, password);
+
+    const browserCacheable = !url.password && !url.expiry_date;
+
+    if (this.redirectCacheEnabled && !url.password) {
+      await this.writeCachedRedirect(
+        short_code,
+        {
+          originalUrl: url.original_url,
+          browserCacheable,
+          owner: { id: url.user_id, tier: url.user?.tier ?? null },
+        },
+        url.expiry_date,
+      );
+    }
+
+    return {
+      originalUrl: url.original_url,
+      cacheHit: false,
+      browserCacheable,
+    };
   }
 
   /**
-   * Rejects access to a password-protected short_code when no password is
-   * supplied or when it does not match the stored hash. Rows without a
-   * password are always allowed.
+   * Owner of a short link, for the redirect rate limit. Reads the redirect
+   * cache first and only queries the DB on a miss. Doesn't touch hit/miss
+   * stats or visit counts. Unknown links return an ownerless result (free
+   * tier), so requests for missing codes are rate limited too.
    */
+  async getRedirectOwner(short_code: string): Promise<RedirectOwner> {
+    if (this.redirectCacheEnabled) {
+      const cached = await this.readCachedRedirect(short_code);
+      if (cached) {
+        return cached.owner;
+      }
+    }
+
+    const url = await this.dbService.urls.findFirst({
+      where: { short_code, deleted_at: null },
+      select: { user_id: true, user: { select: { tier: true } } },
+    });
+    return { id: url?.user_id ?? null, tier: url?.user?.tier ?? null };
+  }
+
+  async getRedirectCacheStats(): Promise<RedirectCacheStats> {
+    const total = this.cacheHits + this.cacheMisses;
+    return {
+      enabled: this.redirectCacheEnabled,
+      hits: this.cacheHits,
+      misses: this.cacheMisses,
+      hitRatio: total === 0 ? 0 : this.cacheHits / total,
+      size: (await this.scanRedirectCacheKeys()).length,
+    };
+  }
+
+  async resetRedirectCacheStats(): Promise<void> {
+    this.cacheHits = 0;
+    this.cacheMisses = 0;
+
+    const keys = await this.scanRedirectCacheKeys();
+    if (keys.length > 0) {
+      await this.redis.unlink(...keys);
+    }
+  }
+
+  private async readCachedRedirect(
+    short_code: string,
+  ): Promise<CachedRedirect | null> {
+    try {
+      const raw = await this.redis.get(REDIRECT_CACHE_PREFIX + short_code);
+      if (!raw) return null;
+      const entry = JSON.parse(raw) as Partial<CachedRedirect>;
+      // Entries cached before owners were stored have no owner: treat them
+      // as a miss so they're rewritten with one.
+      return entry.owner ? (entry as CachedRedirect) : null;
+    } catch (error) {
+      this.logger.warn(
+        `Redirect cache read failed for "${short_code}": ${this.errorMessage(error)}`,
+      );
+      return null;
+    }
+  }
+
+  private async writeCachedRedirect(
+    short_code: string,
+    entry: CachedRedirect,
+    expiry_date: Date | string | null,
+  ): Promise<void> {
+    const expiresAt = this.expiresAt(expiry_date);
+    const ttlMs = Math.min(
+      REDIRECT_CACHE_MAX_TTL_MS,
+      expiresAt === null ? Infinity : expiresAt.getTime() - Date.now(),
+    );
+
+    if (ttlMs <= 0) {
+      return;
+    }
+
+    try {
+      await this.redis.set(
+        REDIRECT_CACHE_PREFIX + short_code,
+        JSON.stringify(entry),
+        'PX',
+        ttlMs,
+      );
+    } catch (error) {
+      this.logger.warn(
+        `Redirect cache write failed for "${short_code}": ${this.errorMessage(error)}`,
+      );
+    }
+  }
+
+  private async invalidateCachedRedirect(short_code: string): Promise<void> {
+    try {
+      await this.redis.del(REDIRECT_CACHE_PREFIX + short_code);
+    } catch (error) {
+      this.logger.error(
+        `Could not invalidate cached redirect for "${short_code}"; it may be served until its TTL ends`,
+        error instanceof Error ? error.stack : String(error),
+      );
+    }
+  }
+
+  private async scanRedirectCacheKeys(): Promise<string[]> {
+    const keys: string[] = [];
+    let cursor = '0';
+    do {
+      const [next, batch] = await this.redis.scan(
+        cursor,
+        'MATCH',
+        `${REDIRECT_CACHE_PREFIX}*`,
+        'COUNT',
+        1000,
+      );
+      keys.push(...batch);
+      cursor = next;
+    } while (cursor !== '0');
+    return keys;
+  }
+
+  private recordVisit(short_code: string): void {
+    this.addVisits(short_code, 1, new Date());
+
+    if (
+      this.visitBuffer.size >= VISIT_FLUSH_MAX_CODES &&
+      !this.inFlightFlush &&
+      !this.lastFlushFailed
+    ) {
+      void this.flushVisits();
+    }
+  }
+
+  private addVisits(short_code: string, count: number, at: Date): void {
+    const pending = this.visitBuffer.get(short_code);
+
+    if (!pending) {
+      this.visitBuffer.set(short_code, { count, lastAccessedAt: at });
+      return;
+    }
+
+    pending.count += count;
+    if (at > pending.lastAccessedAt) {
+      pending.lastAccessedAt = at;
+    }
+  }
+
+  flushVisits(): Promise<void> {
+    if (this.inFlightFlush) {
+      return this.inFlightFlush;
+    }
+    if (this.visitBuffer.size === 0) {
+      return Promise.resolve();
+    }
+
+    const batch = this.visitBuffer;
+    this.visitBuffer = new Map();
+
+    this.inFlightFlush = this.writeVisits(batch)
+      .then(() => {
+        this.lastFlushFailed = false;
+      })
+      .catch((error: unknown) => {
+        this.lastFlushFailed = true;
+        for (const [code, { count, lastAccessedAt }] of batch) {
+          this.addVisits(code, count, lastAccessedAt);
+        }
+        this.logger.error(
+          `Visit flush failed for ${batch.size} short_code(s); will retry`,
+          error instanceof Error ? error.stack : String(error),
+        );
+      })
+      .finally(() => {
+        this.inFlightFlush = null;
+      });
+
+    return this.inFlightFlush;
+  }
+
+  private async writeVisits(batch: Map<string, PendingVisits>): Promise<void> {
+    const rows = Prisma.join(
+      [...batch].map(
+        ([code, { count, lastAccessedAt }]) =>
+          Prisma.sql`(${code}::varchar, ${count}::int, (${lastAccessedAt.toISOString()}::timestamptz AT TIME ZONE 'UTC'))`,
+      ),
+    );
+
+    await this.dbService.$executeRaw`
+      UPDATE urls AS u
+      SET visit_count = u.visit_count + v.visits,
+          last_accessed_at = GREATEST(u.last_accessed_at, v.last_accessed_at)
+      FROM (VALUES ${rows}) AS v(short_code, visits, last_accessed_at)
+      WHERE u.short_code = v.short_code
+        AND u.deleted_at IS NULL
+    `;
+  }
+
   private async assertPasswordMatches(
     url: Pick<urlsModel, 'short_code' | 'password'>,
     password?: string,
@@ -294,6 +564,8 @@ export class UrlsService {
       }
       throw error;
     }
+
+    await this.invalidateCachedRedirect(short_code);
   }
 
   async updateShortCode({
@@ -353,10 +625,15 @@ export class UrlsService {
     }
 
     try {
-      return await this.dbService.urls.update({
+      const updated = await this.dbService.urls.update({
         where: { id: url.id },
         data,
       });
+
+      // The old code may now be renamed or newly password protected.
+      await this.invalidateCachedRedirect(short_code);
+
+      return updated;
     } catch (error) {
       if (this.isUniqueConstraintViolation(error)) {
         throw new ConflictException(
@@ -372,32 +649,34 @@ export class UrlsService {
     }
   }
 
-  /**
-   * expiry_date is a DATE column, so the URL stays valid through the
-   * whole expiry day and only expires once that day is over (local time).
-   */
   private isExpired(expiry_date?: Date | string | null): boolean {
+    const expiresAt = this.expiresAt(expiry_date);
+    return expiresAt !== null && Date.now() >= expiresAt.getTime();
+  }
+
+  private expiresAt(expiry_date?: Date | string | null): Date | null {
     if (!expiry_date) {
-      return false;
+      return null;
     }
 
     const expiry =
       typeof expiry_date === 'string' ? new Date(expiry_date) : expiry_date;
 
     if (Number.isNaN(expiry.getTime())) {
-      return false;
+      return null;
     }
 
-    const startOfToday = new Date();
-    startOfToday.setHours(0, 0, 0, 0);
+    const endOfExpiryDay = new Date(expiry);
+    endOfExpiryDay.setHours(0, 0, 0, 0);
+    endOfExpiryDay.setDate(endOfExpiryDay.getDate() + 1);
+    return endOfExpiryDay;
+  }
 
-    return expiry < startOfToday;
+  private errorMessage(error: unknown): string {
+    return error instanceof Error ? error.message : String(error);
   }
 
   private isUniqueConstraintViolation(error: unknown): boolean {
-    // Prisma throws PrismaClientKnownRequestError with code 'P2002'
-    // for unique constraint violations. Checked structurally here to
-    // avoid importing Prisma's runtime error classes directly.
     return (
       typeof error === 'object' &&
       error !== null &&
@@ -407,8 +686,6 @@ export class UrlsService {
   }
 
   private isRecordNotFoundError(error: unknown): boolean {
-    // Prisma throws PrismaClientKnownRequestError with code 'P2025'
-    // when delete()/update() targets a record that doesn't exist.
     return (
       typeof error === 'object' &&
       error !== null &&
