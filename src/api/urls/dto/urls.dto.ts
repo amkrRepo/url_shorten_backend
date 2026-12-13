@@ -11,7 +11,11 @@ import {
   MinLength,
   MaxLength,
   IsBoolean,
+  IsInt,
+  Min,
+  Max,
 } from 'class-validator';
+import { Type } from 'class-transformer';
 
 const CUSTOM_CODE_PATTERN = /^[A-Za-z0-9_-]{3,30}$/;
 
@@ -66,6 +70,16 @@ export class DeleteShortCode {
   @MinLength(6)
   @MaxLength(72)
   password?: string;
+}
+
+export class ListUrlsQueryDto {
+  // Query params arrive as strings; @Type converts "2" to 2 before validation.
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(1_000_000)
+  page: number = 1;
 }
 
 /**

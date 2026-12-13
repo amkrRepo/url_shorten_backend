@@ -17,6 +17,7 @@ import {
 import {
   BatchShortenDto,
   DeleteShortCode,
+  ListUrlsQueryDto,
   UpdateShortCodeDto,
   UrlDetailsDto,
 } from './dto/urls.dto';
@@ -57,12 +58,6 @@ abstract class UrlsController {
   @HttpCode(HttpStatus.ACCEPTED)
   getUrlDetails(@Query('short_code') short_code: string | string[]) {
     return this.urlsService.getUrlDetails(this.requireShortCode(short_code));
-  }
-
-  @Get('list')
-  @UseGuards(APIKeyGuard)
-  list(@Req() req: AuthenticatedRequest) {
-    return this.urlsService.listUserUrls(req.user.id);
   }
 
   @Get('redirect')
@@ -110,6 +105,13 @@ export class UrlsV1Controller extends UrlsController {
   async shorten(@Body() dto: UrlDetailsDto) {
     return this.urlsService.createShortUrl(dto);
   }
+
+  // Unpaginated: v1 keeps its original response shape until it is removed.
+  @Get('list')
+  @UseGuards(APIKeyGuard)
+  list(@Req() req: AuthenticatedRequest) {
+    return this.urlsService.listUserUrls(req.user.id);
+  }
 }
 
 // Controller for v2.
@@ -121,6 +123,12 @@ export class UrlsV2Controller extends UrlsController {
   @HttpCode(HttpStatus.CREATED)
   shorten(@Body() dto: UrlDetailsDto, @Req() req: AuthenticatedRequest) {
     return this.urlsService.createShortUrl(dto, req.user.id);
+  }
+
+  @Get('list')
+  @UseGuards(APIKeyGuard)
+  list(@Query() query: ListUrlsQueryDto, @Req() req: AuthenticatedRequest) {
+    return this.urlsService.listUserUrlsPaginated(req.user.id, query.page);
   }
 
   @Post('shorten/batch')

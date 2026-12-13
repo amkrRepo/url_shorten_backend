@@ -81,6 +81,20 @@ export type PublicUrl = Omit<urlsModel, 'password'> & {
   has_password: boolean;
 };
 
+export const URLS_PAGE_SIZE = 10;
+
+export interface PaginatedUrls {
+  data: PublicUrl[];
+  pagination: {
+    page: number;
+    page_size: number;
+    total_items: number;
+    total_pages: number;
+    has_next_page: boolean;
+    has_previous_page: boolean;
+  };
+}
+
 @Injectable()
 export class UrlsService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(UrlsService.name);
@@ -139,16 +153,53 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
     return urlDetails;
   }
 
+  private toPublicUrl({ password, ...url }: urlsModel): PublicUrl {
+    return { ...url, has_password: password !== null };
+  }
+
+  /** v1: every URL in one response. Kept unpaginated for v1 compatibility. */
   async listUserUrls(userId: number): Promise<PublicUrl[]> {
     const urls = await this.dbService.urls.findMany({
       where: { user_id: userId, deleted_at: null },
       orderBy: { created_at: 'desc' },
     });
 
-    return urls.map(({ password: storedPassword, ...url }) => ({
-      ...url,
-      has_password: storedPassword !== null,
-    }));
+    return urls.map((url) => this.toPublicUrl(url));
+  }
+
+  /** v2: one page of the user's URLs, newest first, URLS_PAGE_SIZE per page. */
+  async listUserUrlsPaginated(
+    userId: number,
+    page: number,
+  ): Promise<PaginatedUrls> {
+    const where = { user_id: userId, deleted_at: null };
+
+    // Count and page read in one transaction so the totals match the page.
+    const [totalItems, urls] = await this.dbService.$transaction([
+      this.dbService.urls.count({ where }),
+      this.dbService.urls.findMany({
+        where,
+        // id breaks ties between equal created_at values, so a row can't
+        // show up on two pages or be skipped between requests.
+        orderBy: [{ created_at: 'desc' }, { id: 'desc' }],
+        skip: (page - 1) * URLS_PAGE_SIZE,
+        take: URLS_PAGE_SIZE,
+      }),
+    ]);
+
+    const totalPages = Math.ceil(totalItems / URLS_PAGE_SIZE);
+
+    return {
+      data: urls.map((url) => this.toPublicUrl(url)),
+      pagination: {
+        page,
+        page_size: URLS_PAGE_SIZE,
+        total_items: totalItems,
+        total_pages: totalPages,
+        has_next_page: page < totalPages,
+        has_previous_page: page > 1,
+      },
+    };
   }
 
   async createShortUrl(

@@ -96,7 +96,9 @@ function buildRows(userId: number) {
       updated_at: createdAt,
       visit_count: visits,
       last_accessed_at:
-        visits > 0 ? new Date(createdAt.getTime() + randomInt(0, DAY_MS)) : null,
+        visits > 0
+          ? new Date(createdAt.getTime() + randomInt(0, DAY_MS))
+          : null,
       deleted_at: isDeleted ? true : null,
       expiry_date: expiryDate,
     };
