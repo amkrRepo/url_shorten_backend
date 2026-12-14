@@ -19,7 +19,8 @@ Till then v1 keeps working, old routes like `/urls/...` are still redirected to 
 ### What changed
 
 - `POST /urls/shorten` now needs the `x-api-key`in the header (this is the only breaking change)
-- `GET /urls/details`, `GET /urls/redirect` and `GET /urls/list` works similiar in both versions
+- `GET /urls/details` and `GET /urls/redirect` works similiar in both versions
+- `GET /urls/list` is paginated in v2 (since 4.0.0): 10 urls per page with `?page=N`, and the response is `{ data, pagination }` instead of a plain array. v1 still returns every url as a plain array
 
 ### What is new in v2
 

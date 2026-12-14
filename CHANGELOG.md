@@ -2,6 +2,15 @@
 
 All notable changes of the project written down here.
 
+## [4.0.0] - 2026-12-14
+
+### Changed
+
+- **Breaking:** `GET /api/v2/urls/list` is now paginated, 10 urls per page, newest first. Use `?page=N` to pick a page (default 1)
+- **Breaking:** The v2 list response changed from a plain array to `{ data: [...], pagination: {...} }`. The `pagination` object has `page`, `page_size`, `total_items`, `total_pages`, `has_next_page` and `has_previous_page`
+- **Breaking:** The v2 list endpoint now returns 400 for an invalid `page` (not a whole number or less than 1) and for unknown query params like `?limit=50`
+- `GET /api/v1/urls/list` is unchanged and still returns every url as a plain array
+
 ## [3.0.0] - 2026-10-25
 
 ### Added
