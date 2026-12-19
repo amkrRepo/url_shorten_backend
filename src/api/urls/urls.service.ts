@@ -202,6 +202,31 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
+  /**
+   * v2 for users outside the pagination rollout: the same response shape as
+   * listUserUrlsPaginated, but every URL is on page 1 (later pages are empty),
+   * so clients handle one shape whichever cohort they are in.
+   */
+  async listUserUrlsSinglePage(
+    userId: number,
+    page: number,
+  ): Promise<PaginatedUrls> {
+    const urls = await this.listUserUrls(userId);
+    const totalPages = urls.length === 0 ? 0 : 1;
+
+    return {
+      data: page === 1 ? urls : [],
+      pagination: {
+        page,
+        page_size: urls.length,
+        total_items: urls.length,
+        total_pages: totalPages,
+        has_next_page: page < totalPages,
+        has_previous_page: page > 1,
+      },
+    };
+  }
+
   async createShortUrl(
     dto: UrlDetailsDto,
     userId?: number,

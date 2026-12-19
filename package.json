@@ -23,7 +23,8 @@
     "start:loadtest": "dotenv -e .env.test -- nest start",
     "test:load:cache": "dotenv -e .env.test -- k6 run test/load/cache-test.ts",
     "db:seed": "npx tsx prisma/seed.ts",
-    "db:seed:dummy": "npx tsx prisma/seed-dummy-urls.ts"
+    "db:seed:dummy": "npx tsx prisma/seed-dummy-urls.ts",
+    "flag": "npx tsx scripts/feature-flag.ts"
   },
   "dependencies": {
     "@nestjs/common": "^11.0.1",

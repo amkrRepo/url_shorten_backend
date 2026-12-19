@@ -20,7 +20,8 @@ Till then v1 keeps working, old routes like `/urls/...` are still redirected to 
 
 - `POST /urls/shorten` now needs the `x-api-key`in the header (this is the only breaking change)
 - `GET /urls/details` and `GET /urls/redirect` works similiar in both versions
-- `GET /urls/list` is paginated in v2 (since 4.0.0): 10 urls per page with `?page=N`, and the response is `{ data, pagination }` instead of a plain array. v1 still returns every url as a plain array
+- `GET /urls/list` in v2 (since 4.0.0) returns `{ data, pagination }` instead of a plain array. v1 still returns every url as a plain array
+- v2 list pagination (10 urls per page with `?page=N`) is being rolled out to users gradually. Until it reaches everyone, some users get all their urls on page 1. Don't assume a page size: follow `pagination.has_next_page` and it works either way. The `X-Feature-Paginated-List` response header says `on` or `off`
 
 ### What is new in v2
 

@@ -26,6 +26,8 @@ import type { Response } from 'express';
 import { APIKeyGuard } from '../../auth/guards/api-key.guard';
 import type { AuthenticatedRequest } from '../../auth/guards/api-key.guard';
 import { TierGuard } from '../../auth/guards/tier.guard';
+import { FEATURE_FLAGS } from '../../feature-flags/feature-flags';
+import { FeatureFlagsService } from '../../feature-flags/feature-flags.service';
 import {
   RedirectRateLimitGuard,
   ShortenRateLimitGuard,
@@ -118,6 +120,13 @@ export class UrlsV1Controller extends UrlsController {
 
 @Controller({ path: 'urls', version: '2' })
 export class UrlsV2Controller extends UrlsController {
+  constructor(
+    urlsService: UrlsService,
+    private readonly featureFlags: FeatureFlagsService,
+  ) {
+    super(urlsService);
+  }
+
   @Post('shorten')
   @UseGuards(APIKeyGuard, ShortenRateLimitGuard)
   @HttpCode(HttpStatus.CREATED)
@@ -125,10 +134,26 @@ export class UrlsV2Controller extends UrlsController {
     return this.urlsService.createShortUrl(dto, req.user.id);
   }
 
+  // The { data, pagination } shape is the same for everyone. Only the page
+  // size is rolled out gradually: users in the rollout get 10 per page,
+  // everyone else gets all their URLs on page 1 until the flag reaches 100%.
   @Get('list')
   @UseGuards(APIKeyGuard)
-  list(@Query() query: ListUrlsQueryDto, @Req() req: AuthenticatedRequest) {
-    return this.urlsService.listUserUrlsPaginated(req.user.id, query.page);
+  async list(
+    @Query() query: ListUrlsQueryDto,
+    @Req() req: AuthenticatedRequest,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const paginated = await this.featureFlags.isEnabled(
+      FEATURE_FLAGS.PAGINATED_URL_LIST,
+      req.user.id,
+    );
+    // Lets clients and QA see which version they got.
+    res.setHeader('X-Feature-Paginated-List', paginated ? 'on' : 'off');
+
+    return paginated
+      ? this.urlsService.listUserUrlsPaginated(req.user.id, query.page)
+      : this.urlsService.listUserUrlsSinglePage(req.user.id, query.page);
   }
 
   @Post('shorten/batch')

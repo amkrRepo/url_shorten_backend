@@ -4,10 +4,15 @@ All notable changes of the project written down here.
 
 ## [4.0.0] - 2026-12-14
 
+### Added
+
+- Feature flags with gradual rollouts. Each flag has a rollout percentage (0-100) stored in Redis under `feature:<flag>:rollout`, and a user is always in or out of the same percentage (bucketed by user id). Change it without a deploy with `npm run flag -- <flag> <percent>`, `0` is the kill switch. A missing value, or Redis being down before any value was read, means off
+- `X-Feature-Paginated-List: on|off` response header on `GET /api/v2/urls/list`, and a `feature.paginated_url_list` Sentry tag, to tell the two groups apart
+
 ### Changed
 
-- **Breaking:** `GET /api/v2/urls/list` is now paginated, 10 urls per page, newest first. Use `?page=N` to pick a page (default 1)
-- **Breaking:** The v2 list response changed from a plain array to `{ data: [...], pagination: {...} }`. The `pagination` object has `page`, `page_size`, `total_items`, `total_pages`, `has_next_page` and `has_previous_page`
+- **Breaking:** `GET /api/v2/urls/list` is now paginated, 10 urls per page, newest first. Use `?page=N` to pick a page (default 1). Pagination is being rolled out gradually behind the `paginated_url_list` flag: users outside the rollout get all their urls on page 1 (`page_size` = `total_items`, later pages are empty) until the flag reaches 100%
+- **Breaking:** The v2 list response changed from a plain array to `{ data: [...], pagination: {...} }` for every user, in or out of the rollout. The `pagination` object has `page`, `page_size`, `total_items`, `total_pages`, `has_next_page` and `has_previous_page`
 - **Breaking:** The v2 list endpoint now returns 400 for an invalid `page` (not a whole number or less than 1) and for unknown query params like `?limit=50`
 - `GET /api/v1/urls/list` is unchanged and still returns every url as a plain array
 
