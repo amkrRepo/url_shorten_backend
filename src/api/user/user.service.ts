@@ -19,9 +19,12 @@ export class UserService {
   ) {}
 
   async findUserByApiKey(key: string) {
-    return this.dbService.users.findUnique({
-      where: { api_key: key },
-    });
+    // Runs on every authenticated request (APIKeyGuard).
+    return this.dbService.retryRead('findUserByApiKey', () =>
+      this.dbService.users.findUnique({
+        where: { api_key: key },
+      }),
+    );
   }
 
   createNewUser(dto: UsersDto) {
@@ -45,7 +48,9 @@ export class UserService {
       );
     }
 
-    const user = await this.dbService.users.findUnique({ where: { email } });
+    const user = await this.dbService.retryRead('updateUserTier', () =>
+      this.dbService.users.findUnique({ where: { email } }),
+    );
     if (!user) {
       throw new NotFoundException('User not found');
     }
@@ -70,10 +75,14 @@ export class UserService {
    */
   private async invalidateCachedRedirects(userId: number): Promise<void> {
     try {
-      const urls = await this.dbService.urls.findMany({
-        where: { user_id: userId },
-        select: { short_code: true },
-      });
+      const urls = await this.dbService.retryRead(
+        'invalidateCachedRedirects',
+        () =>
+          this.dbService.urls.findMany({
+            where: { user_id: userId },
+            select: { short_code: true },
+          }),
+      );
       if (urls.length > 0) {
         await this.redis.unlink(
           ...urls.map((url) => REDIRECT_CACHE_PREFIX + url.short_code),

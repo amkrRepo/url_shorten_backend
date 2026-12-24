@@ -2,6 +2,18 @@
 
 All notable changes of the project written down here.
 
+## [Unreleased]
+
+### Added
+
+- Retries with exponential backoff and jitter for transient database errors (connection lost or refused, timeouts, full connection pool, deadlocks). Only reads are retried: looking up an API key, resolving a redirect, listing urls, and the lookups before an update or delete. Writes are never retried, since a write that failed after committing would be applied twice. Defaults are 3 attempts with waits of up to 50ms then 100ms, configurable with `DB_RETRY_MAX_ATTEMPTS`, `DB_RETRY_BASE_DELAY_MS` and `DB_RETRY_MAX_DELAY_MS`. Each retry logs a warning and adds a Sentry breadcrumb
+- On startup the app pings the database with backoff (up to `DB_STARTUP_MAX_ATTEMPTS`, about 8s) so it waits for a database that is still starting. If the database is still unreachable it starts anyway and logs an error, same as before
+
+### Changed
+
+- Visit count flushes back off after a failure: instead of retrying every 10s, the wait doubles (about 20s, 40s, 80s ... up to 5 minutes) and goes back to 10s after the next successful flush
+- The in-memory visit buffer now holds at most 100,000 short_codes. While flushes are failing and the buffer is full, visits to short_codes that aren't already buffered are dropped, and the number dropped is logged once a flush succeeds. Previously the buffer could grow without limit during a long database outage
+
 ## [4.0.0] - 2026-12-14
 
 ### Added
