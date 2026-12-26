@@ -18,11 +18,21 @@ import type { UrlDetailsDto } from './dto/urls.dto';
 import type { urlsModel } from 'generated/prisma/models/urls';
 import { generateShortCode } from '../../common/short-code-utils';
 import { hashPassword, verifyPassword } from '../../common/password-utils';
+import { backoffDelay } from '../../common/retry';
 
 const MAX_GENERATION_ATTEMPTS = 5;
 
-const VISIT_FLUSH_INTERVAL_MS = 10000;
+export const VISIT_FLUSH_INTERVAL_MS = 10000;
 const VISIT_FLUSH_MAX_CODES = 500;
+/** Longest wait between flushes while they keep failing. */
+export const VISIT_FLUSH_MAX_BACKOFF_MS = 5 * 60_000;
+/**
+ * Most short_codes held in memory, counting buffered ones and ones in a
+ * flush that's running. While the DB is down nothing leaves the buffer, so
+ * without a cap it would grow until the process runs out of memory. Once
+ * full, visits to short_codes not already buffered are dropped (and counted).
+ */
+export const VISIT_BUFFER_MAX_CODES = 100_000;
 
 export const REDIRECT_CACHE_PREFIX = 'redirect:';
 const REDIRECT_CACHE_MAX_TTL_MS =
@@ -81,6 +91,20 @@ export type PublicUrl = Omit<urlsModel, 'password'> & {
   has_password: boolean;
 };
 
+export const URLS_PAGE_SIZE = 10;
+
+export interface PaginatedUrls {
+  data: PublicUrl[];
+  pagination: {
+    page: number;
+    page_size: number;
+    total_items: number;
+    total_pages: number;
+    has_next_page: boolean;
+    has_previous_page: boolean;
+  };
+}
+
 @Injectable()
 export class UrlsService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(UrlsService.name);
@@ -95,7 +119,12 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
   private visitBuffer = new Map<string, PendingVisits>();
   private flushTimer?: NodeJS.Timeout;
   private inFlightFlush: Promise<void> | null = null;
-  private lastFlushFailed = false;
+  /** Size of the batch inFlightFlush is writing (0 when none is running). */
+  private inFlightCodes = 0;
+  private consecutiveFlushFailures = 0;
+  /** Visits dropped because the buffer was full, since the last good flush. */
+  private droppedVisits = 0;
+  private stopped = false;
 
   constructor(
     private readonly dbService: DbService,
@@ -103,15 +132,12 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
   ) {}
 
   onModuleInit() {
-    this.flushTimer = setInterval(() => {
-      void this.flushVisits();
-    }, VISIT_FLUSH_INTERVAL_MS);
-    // Don't keep the process alive just for the flush timer.
-    this.flushTimer.unref();
+    this.scheduleNextFlush();
   }
 
   async onModuleDestroy() {
-    clearInterval(this.flushTimer);
+    this.stopped = true;
+    clearTimeout(this.flushTimer);
 
     await this.inFlightFlush;
     await this.flushVisits();
@@ -124,9 +150,11 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
   }
 
   async getUrlDetails(short_code: string) {
-    const urlDetails = await this.dbService.urls.findUnique({
-      where: { short_code },
-    });
+    const urlDetails = await this.dbService.retryRead('getUrlDetails', () =>
+      this.dbService.urls.findUnique({
+        where: { short_code },
+      }),
+    );
 
     if (!urlDetails || urlDetails.deleted_at) {
       throw new NotFoundException('URL not found');
@@ -139,16 +167,85 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
     return urlDetails;
   }
 
-  async listUserUrls(userId: number): Promise<PublicUrl[]> {
-    const urls = await this.dbService.urls.findMany({
-      where: { user_id: userId, deleted_at: null },
-      orderBy: { created_at: 'desc' },
-    });
+  private toPublicUrl({ password, ...url }: urlsModel): PublicUrl {
+    return { ...url, has_password: password !== null };
+  }
 
-    return urls.map(({ password: storedPassword, ...url }) => ({
-      ...url,
-      has_password: storedPassword !== null,
-    }));
+  /** v1: every URL in one response. Kept unpaginated for v1 compatibility. */
+  async listUserUrls(userId: number): Promise<PublicUrl[]> {
+    const urls = await this.dbService.retryRead('listUserUrls', () =>
+      this.dbService.urls.findMany({
+        where: { user_id: userId, deleted_at: null },
+        orderBy: { created_at: 'desc' },
+      }),
+    );
+
+    return urls.map((url) => this.toPublicUrl(url));
+  }
+
+  /** v2: one page of the user's URLs, newest first, URLS_PAGE_SIZE per page. */
+  async listUserUrlsPaginated(
+    userId: number,
+    page: number,
+  ): Promise<PaginatedUrls> {
+    const where = { user_id: userId, deleted_at: null };
+
+    // Count and page read in one transaction so the totals match the page.
+    // A retry reruns the whole transaction, never one query inside it.
+    const [totalItems, urls] = await this.dbService.retryRead(
+      'listUserUrlsPaginated',
+      () =>
+        this.dbService.$transaction([
+          this.dbService.urls.count({ where }),
+          this.dbService.urls.findMany({
+            where,
+            // id breaks ties between equal created_at values, so a row can't
+            // show up on two pages or be skipped between requests.
+            orderBy: [{ created_at: 'desc' }, { id: 'desc' }],
+            skip: (page - 1) * URLS_PAGE_SIZE,
+            take: URLS_PAGE_SIZE,
+          }),
+        ]),
+    );
+
+    const totalPages = Math.ceil(totalItems / URLS_PAGE_SIZE);
+
+    return {
+      data: urls.map((url) => this.toPublicUrl(url)),
+      pagination: {
+        page,
+        page_size: URLS_PAGE_SIZE,
+        total_items: totalItems,
+        total_pages: totalPages,
+        has_next_page: page < totalPages,
+        has_previous_page: page > 1,
+      },
+    };
+  }
+
+  /**
+   * v2 for users outside the pagination rollout: the same response shape as
+   * listUserUrlsPaginated, but every URL is on page 1 (later pages are empty),
+   * so clients handle one shape whichever cohort they are in.
+   */
+  async listUserUrlsSinglePage(
+    userId: number,
+    page: number,
+  ): Promise<PaginatedUrls> {
+    const urls = await this.listUserUrls(userId);
+    const totalPages = urls.length === 0 ? 0 : 1;
+
+    return {
+      data: page === 1 ? urls : [],
+      pagination: {
+        page,
+        page_size: urls.length,
+        total_items: urls.length,
+        total_pages: totalPages,
+        has_next_page: page < totalPages,
+        has_previous_page: page > 1,
+      },
+    };
   }
 
   async createShortUrl(
@@ -161,20 +258,23 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
 
     const expiry_date = dto.expiry_date ? new Date(dto.expiry_date) : null;
 
-    if (dto.custom_code) {
+    const custom_code = dto.custom_code;
+    if (custom_code) {
       try {
-        return await this.dbService.urls.create({
-          data: {
-            original_url: dto.original_url,
-            short_code: dto.custom_code,
-            user_id: userId ?? null,
-            expiry_date,
-          },
-        });
+        return await this.dbService.guard('createShortUrl', () =>
+          this.dbService.urls.create({
+            data: {
+              original_url: dto.original_url,
+              short_code: custom_code,
+              user_id: userId ?? null,
+              expiry_date,
+            },
+          }),
+        );
       } catch (error) {
         if (this.isUniqueConstraintViolation(error)) {
           throw new ConflictException(
-            `custom_code "${dto.custom_code}" is already taken`,
+            `custom_code "${custom_code}" is already taken`,
           );
         }
         throw error;
@@ -226,17 +326,19 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
     for (let attempt = 0; attempt < MAX_GENERATION_ATTEMPTS; attempt++) {
       const short_code = generateShortCode();
       try {
-        return await this.dbService.urls.create({
-          data: {
-            original_url,
-            short_code,
-            user_id: userId ?? null,
-            expiry_date,
-          },
-        });
+        return await this.dbService.guard('createGeneratedUrl', () =>
+          this.dbService.urls.create({
+            data: {
+              original_url,
+              short_code,
+              user_id: userId ?? null,
+              expiry_date,
+            },
+          }),
+        );
       } catch (error) {
         if (!this.isUniqueConstraintViolation(error)) {
-          // Not a collision — a real DB error. Let it bubble up as a 500.
+          // Not a collision: a real DB error (500) or an open circuit (503).
           throw error;
         }
 
@@ -254,10 +356,12 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
   }
 
   async findByShortCode(short_code: string, password?: string) {
-    const url = await this.dbService.urls.findFirst({
-      where: { short_code, deleted_at: null },
-      include: { user: { select: { tier: true } } },
-    });
+    const url = await this.dbService.retryRead('findByShortCode', () =>
+      this.dbService.urls.findFirst({
+        where: { short_code, deleted_at: null },
+        include: { user: { select: { tier: true } } },
+      }),
+    );
 
     if (!url) {
       throw new NotFoundException(
@@ -327,10 +431,12 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
       }
     }
 
-    const url = await this.dbService.urls.findFirst({
-      where: { short_code, deleted_at: null },
-      select: { user_id: true, user: { select: { tier: true } } },
-    });
+    const url = await this.dbService.retryRead('getRedirectOwner', () =>
+      this.dbService.urls.findFirst({
+        where: { short_code, deleted_at: null },
+        select: { user_id: true, user: { select: { tier: true } } },
+      }),
+    );
     return { id: url?.user_id ?? null, tier: url?.user?.tier ?? null };
   }
 
@@ -431,15 +537,58 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
   }
 
   private recordVisit(short_code: string): void {
+    if (
+      !this.visitBuffer.has(short_code) &&
+      this.visitBuffer.size + this.inFlightCodes >= VISIT_BUFFER_MAX_CODES
+    ) {
+      if (this.droppedVisits === 0) {
+        this.logger.warn(
+          `Visit buffer is full (${VISIT_BUFFER_MAX_CODES} short_codes) while flushes are failing; dropping visits to new short_codes until a flush succeeds`,
+        );
+      }
+      this.droppedVisits++;
+      return;
+    }
+
     this.addVisits(short_code, 1, new Date());
 
+    // Size-triggered flushes only while the DB is healthy. After a failure,
+    // the backoff in scheduleNextFlush decides when to try again.
     if (
       this.visitBuffer.size >= VISIT_FLUSH_MAX_CODES &&
       !this.inFlightFlush &&
-      !this.lastFlushFailed
+      this.consecutiveFlushFailures === 0
     ) {
       void this.flushVisits();
     }
+  }
+
+  /**
+   * Flushes every VISIT_FLUSH_INTERVAL_MS while flushes succeed. After a
+   * failure the wait doubles each time (about 20s, 40s, 80s ... up to
+   * VISIT_FLUSH_MAX_BACKOFF_MS). It's jittered so instances don't all retry
+   * together, and the next success resets it. That way a struggling DB isn't
+   * sent the same ever-growing UPDATE every 10 seconds.
+   */
+  private scheduleNextFlush(): void {
+    if (this.stopped) {
+      return;
+    }
+
+    const delay =
+      this.consecutiveFlushFailures === 0
+        ? VISIT_FLUSH_INTERVAL_MS
+        : backoffDelay(this.consecutiveFlushFailures, {
+            baseDelayMs: VISIT_FLUSH_INTERVAL_MS * 2,
+            maxDelayMs: VISIT_FLUSH_MAX_BACKOFF_MS,
+            jitter: 'equal',
+          });
+
+    this.flushTimer = setTimeout(() => {
+      void this.flushVisits().finally(() => this.scheduleNextFlush());
+    }, delay);
+    // Don't keep the process alive just for the flush timer.
+    this.flushTimer.unref();
   }
 
   private addVisits(short_code: string, count: number, at: Date): void {
@@ -466,23 +615,33 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
 
     const batch = this.visitBuffer;
     this.visitBuffer = new Map();
+    this.inFlightCodes = batch.size;
 
     this.inFlightFlush = this.writeVisits(batch)
       .then(() => {
-        this.lastFlushFailed = false;
+        this.consecutiveFlushFailures = 0;
+        if (this.droppedVisits > 0) {
+          this.logger.error(
+            `Dropped ${this.droppedVisits} visit(s) while the visit buffer was full`,
+          );
+          this.droppedVisits = 0;
+        }
       })
       .catch((error: unknown) => {
-        this.lastFlushFailed = true;
+        this.consecutiveFlushFailures++;
+        // Not capped: these codes were already counted against
+        // VISIT_BUFFER_MAX_CODES while in flight.
         for (const [code, { count, lastAccessedAt }] of batch) {
           this.addVisits(code, count, lastAccessedAt);
         }
         this.logger.error(
-          `Visit flush failed for ${batch.size} short_code(s); will retry`,
+          `Visit flush failed for ${batch.size} short_code(s) (${this.consecutiveFlushFailures} in a row); will retry with backoff`,
           error instanceof Error ? error.stack : String(error),
         );
       })
       .finally(() => {
         this.inFlightFlush = null;
+        this.inFlightCodes = 0;
       });
 
     return this.inFlightFlush;
@@ -535,9 +694,12 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
     userId: number;
     password?: string;
   }): Promise<void> {
-    const url = await this.dbService.urls.findFirst({
-      where: { short_code, deleted_at: null },
-    });
+    // Only this lookup is retried; the update below is a write.
+    const url = await this.dbService.retryRead('deleteByShortCode', () =>
+      this.dbService.urls.findFirst({
+        where: { short_code, deleted_at: null },
+      }),
+    );
 
     if (!url) {
       throw new NotFoundException(
@@ -552,10 +714,12 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
     await this.assertPasswordMatches(url, password);
 
     try {
-      await this.dbService.urls.update({
-        where: { id: url.id },
-        data: { deleted_at: true },
-      });
+      await this.dbService.guard('deleteByShortCode', () =>
+        this.dbService.urls.update({
+          where: { id: url.id },
+          data: { deleted_at: true },
+        }),
+      );
     } catch (error) {
       if (this.isRecordNotFoundError(error)) {
         throw new NotFoundException(
@@ -581,9 +745,12 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
     password?: string;
     clearPassword?: boolean;
   }): Promise<urlsModel> {
-    const url = await this.dbService.urls.findFirst({
-      where: { short_code, deleted_at: null },
-    });
+    // Only this lookup is retried; the update below is a write.
+    const url = await this.dbService.retryRead('updateShortCode', () =>
+      this.dbService.urls.findFirst({
+        where: { short_code, deleted_at: null },
+      }),
+    );
 
     if (!url) {
       throw new NotFoundException(
@@ -625,10 +792,12 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
     }
 
     try {
-      const updated = await this.dbService.urls.update({
-        where: { id: url.id },
-        data,
-      });
+      const updated = await this.dbService.guard('updateShortCode', () =>
+        this.dbService.urls.update({
+          where: { id: url.id },
+          data,
+        }),
+      );
 
       // The old code may now be renamed or newly password protected.
       await this.invalidateCachedRedirect(short_code);

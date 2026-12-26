@@ -19,9 +19,12 @@ export class UserService {
   ) {}
 
   async findUserByApiKey(key: string) {
-    return this.dbService.users.findUnique({
-      where: { api_key: key },
-    });
+    // Runs on every authenticated request (APIKeyGuard).
+    return this.dbService.retryRead('findUserByApiKey', () =>
+      this.dbService.users.findUnique({
+        where: { api_key: key },
+      }),
+    );
   }
 
   createNewUser(dto: UsersDto) {
@@ -29,13 +32,15 @@ export class UserService {
     // enable `whitelist`, so unknown body keys would otherwise survive
     // validation and reach Prisma. Tier can only be assigned via
     // updateUserTier, never at signup.
-    return this.dbService.users.create({
-      data: {
-        email: dto.email,
-        name: dto.name,
-        api_key: dto.api_key,
-      },
-    });
+    return this.dbService.guard('createNewUser', () =>
+      this.dbService.users.create({
+        data: {
+          email: dto.email,
+          name: dto.name,
+          api_key: dto.api_key,
+        },
+      }),
+    );
   }
 
   async updateUserTier(email: string, tier: 'enterprise') {
@@ -45,7 +50,9 @@ export class UserService {
       );
     }
 
-    const user = await this.dbService.users.findUnique({ where: { email } });
+    const user = await this.dbService.retryRead('updateUserTier', () =>
+      this.dbService.users.findUnique({ where: { email } }),
+    );
     if (!user) {
       throw new NotFoundException('User not found');
     }
@@ -54,10 +61,12 @@ export class UserService {
       return user;
     }
 
-    const updated = await this.dbService.users.update({
-      where: { email },
-      data: { tier: 'enterprise' },
-    });
+    const updated = await this.dbService.guard('updateUserTier', () =>
+      this.dbService.users.update({
+        where: { email },
+        data: { tier: 'enterprise' },
+      }),
+    );
 
     await this.invalidateCachedRedirects(updated.id);
     return updated;
@@ -70,10 +79,14 @@ export class UserService {
    */
   private async invalidateCachedRedirects(userId: number): Promise<void> {
     try {
-      const urls = await this.dbService.urls.findMany({
-        where: { user_id: userId },
-        select: { short_code: true },
-      });
+      const urls = await this.dbService.retryRead(
+        'invalidateCachedRedirects',
+        () =>
+          this.dbService.urls.findMany({
+            where: { user_id: userId },
+            select: { short_code: true },
+          }),
+      );
       if (urls.length > 0) {
         await this.redis.unlink(
           ...urls.map((url) => REDIRECT_CACHE_PREFIX + url.short_code),
