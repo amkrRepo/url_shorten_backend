@@ -32,13 +32,15 @@ export class UserService {
     // enable `whitelist`, so unknown body keys would otherwise survive
     // validation and reach Prisma. Tier can only be assigned via
     // updateUserTier, never at signup.
-    return this.dbService.users.create({
-      data: {
-        email: dto.email,
-        name: dto.name,
-        api_key: dto.api_key,
-      },
-    });
+    return this.dbService.guard('createNewUser', () =>
+      this.dbService.users.create({
+        data: {
+          email: dto.email,
+          name: dto.name,
+          api_key: dto.api_key,
+        },
+      }),
+    );
   }
 
   async updateUserTier(email: string, tier: 'enterprise') {
@@ -59,10 +61,12 @@ export class UserService {
       return user;
     }
 
-    const updated = await this.dbService.users.update({
-      where: { email },
-      data: { tier: 'enterprise' },
-    });
+    const updated = await this.dbService.guard('updateUserTier', () =>
+      this.dbService.users.update({
+        where: { email },
+        data: { tier: 'enterprise' },
+      }),
+    );
 
     await this.invalidateCachedRedirects(updated.id);
     return updated;

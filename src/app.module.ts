@@ -10,6 +10,7 @@ import { AppController } from './app.controller';
 import { AppService } from './app.service';
 import { UrlsModule } from './api/urls/urls.module';
 import { DbModule } from './db/db.module';
+import { DatabaseUnavailableFilter } from './db/database-unavailable.filter';
 import { RedisModule } from './redis/redis.module';
 import { UserModule } from './api/user/user.module';
 import { HealthModule } from './health/health.module';
@@ -34,6 +35,10 @@ import { UrlsV1Controller, UrlsV2Controller } from './api/urls/urls.controller';
   controllers: [AppController],
   providers: [
     { provide: APP_FILTER, useClass: SentryGlobalFilter },
+    // Must come after SentryGlobalFilter: Nest tries global filters in
+    // reverse order, and Sentry's catches everything, so a filter listed
+    // before it would never run.
+    { provide: APP_FILTER, useClass: DatabaseUnavailableFilter },
     AppService,
     BlacklistService,
   ],

@@ -8,9 +8,11 @@ All notable changes of the project written down here.
 
 - Retries with exponential backoff and jitter for transient database errors (connection lost or refused, timeouts, full connection pool, deadlocks). Only reads are retried: looking up an API key, resolving a redirect, listing urls, and the lookups before an update or delete. Writes are never retried, since a write that failed after committing would be applied twice. Defaults are 3 attempts with waits of up to 50ms then 100ms, configurable with `DB_RETRY_MAX_ATTEMPTS`, `DB_RETRY_BASE_DELAY_MS` and `DB_RETRY_MAX_DELAY_MS`. Each retry logs a warning and adds a Sentry breadcrumb
 - On startup the app pings the database with backoff (up to `DB_STARTUP_MAX_ATTEMPTS`, about 8s) so it waits for a database that is still starting. If the database is still unreachable it starts anyway and logs an error, same as before
+- Circuit breaker for database calls. After 3 calls in a row fail with a transient error, the app stops calling the database for 10 seconds and answers **503 Service Unavailable** with a `Retry-After` header instead of a slow 500. After the cooldown, one trial call goes through: if it succeeds the circuit closes, if it fails it stays open for another 10 seconds. Reads and writes both go through it; a read counts once, after its retries. Errors like a duplicate key mean the database answered, so they don't count. `/health`, the startup ping and the visit flush skip the breaker. Each app instance has its own breaker. Configurable with `DB_CIRCUIT_FAILURE_THRESHOLD` and `DB_CIRCUIT_COOLDOWN_MS`. Opening the circuit logs an error and sends one Sentry event
 
 ### Changed
 
+- While the database circuit is open, request logs are skipped instead of each request waiting for a log write that will fail
 - Visit count flushes back off after a failure: instead of retrying every 10s, the wait doubles (about 20s, 40s, 80s ... up to 5 minutes) and goes back to 10s after the next successful flush
 - The in-memory visit buffer now holds at most 100,000 short_codes. While flushes are failing and the buffer is full, visits to short_codes that aren't already buffered are dropped, and the number dropped is logged once a flush succeeds. Previously the buffer could grow without limit during a long database outage
 

@@ -258,20 +258,23 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
 
     const expiry_date = dto.expiry_date ? new Date(dto.expiry_date) : null;
 
-    if (dto.custom_code) {
+    const custom_code = dto.custom_code;
+    if (custom_code) {
       try {
-        return await this.dbService.urls.create({
-          data: {
-            original_url: dto.original_url,
-            short_code: dto.custom_code,
-            user_id: userId ?? null,
-            expiry_date,
-          },
-        });
+        return await this.dbService.guard('createShortUrl', () =>
+          this.dbService.urls.create({
+            data: {
+              original_url: dto.original_url,
+              short_code: custom_code,
+              user_id: userId ?? null,
+              expiry_date,
+            },
+          }),
+        );
       } catch (error) {
         if (this.isUniqueConstraintViolation(error)) {
           throw new ConflictException(
-            `custom_code "${dto.custom_code}" is already taken`,
+            `custom_code "${custom_code}" is already taken`,
           );
         }
         throw error;
@@ -323,17 +326,19 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
     for (let attempt = 0; attempt < MAX_GENERATION_ATTEMPTS; attempt++) {
       const short_code = generateShortCode();
       try {
-        return await this.dbService.urls.create({
-          data: {
-            original_url,
-            short_code,
-            user_id: userId ?? null,
-            expiry_date,
-          },
-        });
+        return await this.dbService.guard('createGeneratedUrl', () =>
+          this.dbService.urls.create({
+            data: {
+              original_url,
+              short_code,
+              user_id: userId ?? null,
+              expiry_date,
+            },
+          }),
+        );
       } catch (error) {
         if (!this.isUniqueConstraintViolation(error)) {
-          // Not a collision — a real DB error. Let it bubble up as a 500.
+          // Not a collision: a real DB error (500) or an open circuit (503).
           throw error;
         }
 
@@ -709,10 +714,12 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
     await this.assertPasswordMatches(url, password);
 
     try {
-      await this.dbService.urls.update({
-        where: { id: url.id },
-        data: { deleted_at: true },
-      });
+      await this.dbService.guard('deleteByShortCode', () =>
+        this.dbService.urls.update({
+          where: { id: url.id },
+          data: { deleted_at: true },
+        }),
+      );
     } catch (error) {
       if (this.isRecordNotFoundError(error)) {
         throw new NotFoundException(
@@ -785,10 +792,12 @@ export class UrlsService implements OnModuleInit, OnModuleDestroy {
     }
 
     try {
-      const updated = await this.dbService.urls.update({
-        where: { id: url.id },
-        data,
-      });
+      const updated = await this.dbService.guard('updateShortCode', () =>
+        this.dbService.urls.update({
+          where: { id: url.id },
+          data,
+        }),
+      );
 
       // The old code may now be renamed or newly password protected.
       await this.invalidateCachedRedirect(short_code);
